@@ -4,13 +4,33 @@ from bson import ObjectId
 from pymongo.errors import DuplicateKeyError
 from pyrogram.types import InlineKeyboardButton as B, InlineKeyboardMarkup as K
 from bot.keyboards import user as kb
-from bot.keyboards.admin import main as admin_kb
+from bot.keyboards.admin import broadcast_menu as broadcast_kb, main as admin_kb
 from bot.utils.formatting import collection_text
 from bot.utils.pagination import page_data
 from bot.utils.time import now
 import logging
 
 log=logging.getLogger(__name__)
+BOT_COMMANDS=(
+ ('start','Start the bot, open main menu, or view a shared link'),
+ ('checkin','Claim daily check-in tokens and streak bonus'),
+ ('cancel','Cancel active payment upload or admin workflow'),
+ ('admin','Open the admin control panel (Admins only)'),
+ ('broadcast','Broadcast text, media, or collection to all users (Admin)'),
+ ('newcollection','Add collection: Title | Category | Price | Desc (Admin)'),
+ ('newbatchcollection','Import batch: Title | Cat | Price | FirstID | LastID (Admin)'),
+ ('finishcollection','Finish and publish manual collection upload (Admin)'),
+ ('listcollections','List recent 30 collections with IDs and status (Admin)'),
+ ('newcategory','Create category: Name | Optional description (Admin)'),
+ ('listcategories','List all categories with IDs and status (Admin)'),
+ ('newshortener','Add shortener: Name|URL|Key|Domain|Reward|Cooldown (Admin)'),
+ ('set','Update setting: /set key value (Admin)'),
+ ('ban','Ban a user: /ban user_id [reason] (Admin)'),
+ ('unban','Unban a user: /unban user_id (Admin)'),
+ ('tokens','Adjust user tokens: /tokens user_id +/-amount (Admin)'),
+ ('buttonstyles','Test Pyrofork button style compatibility (Admin)'),
+ ('restart','Restart the bot process (Admin)'),
+)
 class AppService:
  def __init__(self,app,db,config,users,collections,tokens,rewards,shorteners,media,settings,storage): self.app,self.db,self.config,self.users,self.collections,self.tokens,self.rewards,self.shorteners,self.media,self.settings,self.storage=app,db,config,users,collections,tokens,rewards,shorteners,media,settings,storage
  async def admin_ok(self,id):
@@ -117,15 +137,30 @@ class AppService:
    s=await self.settings.get()
    if not await self.users.daily_view(u['telegram_id'],s['daily_free_limit']):return await self.edit(q,'🎬 <b>Daily free limit reached</b>\n<blockquote><i>Earn tokens or unlock a collection to keep watching.</i></blockquote>',K([[B('💰 Earn Tokens','menu:earn')],[B('📦 Browse Collections','menu:start'),B('🏠 Main Menu','menu:home')]]))
    c=await self.collections.latest();return await self.show_collection(q,u,c) if c else await self.edit(q,'📭 No active collections are available yet.',kb.back())
+ async def collection_card_parts(self,c):
+  """Return formatted collection caption and deep-link URL for a collection card."""
+  cat=await self.db.categories.find_one({'_id':ObjectId(c['category_id'])}) if c.get('category_id') else None
+  token=await self.collections.share_token(c)
+  username=getattr(self.config,'bot_username','')
+  share_url=f'https://t.me/{username}?start={token}' if username else None
+  return collection_text(c,(cat or {}).get('name','Uncategorized')), share_url
+ async def collection_card(self,c,saved=False,user_id=None):
+  """Build collection card caption and Start Watching inline keyboard."""
+  if user_id is not None:
+   saved=bool(await self.db.saved_collections.find_one({'user_id':user_id,'collection_id':c['_id']}))
+  text,share_url=await self.collection_card_parts(c)
+  return text, kb.card(str(c['_id']),saved,share_url)
  async def show_collection(self,q,u,c):
-  s=await self.settings.get();await self.collections.viewed(u['telegram_id'],c,s['view_window_seconds']);cat=await self.db.categories.find_one({'_id':ObjectId(c['category_id'])}) if c.get('category_id') else None;saved=bool(await self.db.saved_collections.find_one({'user_id':u['telegram_id'],'collection_id':c['_id']}));text=collection_text(c,(cat or {}).get('name','Uncategorized')); token=await self.collections.share_token(c); markup=kb.card(str(c['_id']),saved,f'https://t.me/{self.config.bot_username}?start={token}')
+  s=await self.settings.get();await self.collections.viewed(u['telegram_id'],c,s['view_window_seconds'])
+  text,markup=await self.collection_card(c,user_id=u['telegram_id'])
   try:
    from pyrogram.types import InputMediaPhoto
    if q.message.photo: return await q.message.edit_media(InputMediaPhoto(c['cover_file_id'],caption=text),reply_markup=markup)
    await q.message.reply_photo(c['cover_file_id'],caption=text,reply_markup=markup); return await self.edit(q,'📦 <b>Collection card opened below.</b>',kb.back())
   except Exception: return await self.edit(q,text,markup)
  async def show_collection_message(self,m,u,c):
-  s=await self.settings.get();await self.collections.viewed(u['telegram_id'],c,s['view_window_seconds']);cat=await self.db.categories.find_one({'_id':ObjectId(c['category_id'])}) if c.get('category_id') else None;saved=bool(await self.db.saved_collections.find_one({'user_id':u['telegram_id'],'collection_id':c['_id']}));text=collection_text(c,(cat or {}).get('name','Uncategorized'));token=await self.collections.share_token(c);markup=kb.card(str(c['_id']),saved,f'https://t.me/{self.config.bot_username}?start={token}')
+  s=await self.settings.get();await self.collections.viewed(u['telegram_id'],c,s['view_window_seconds'])
+  text,markup=await self.collection_card(c,user_id=u['telegram_id'])
   try:return await m.reply_photo(c['cover_file_id'],caption=text,reply_markup=markup)
   except Exception:return await m.reply_text(text,reply_markup=markup)
  async def collection_action(self,q,u,p):
@@ -217,32 +252,76 @@ class AppService:
   try:await q.message.edit_reply_markup(reply_markup=None)
   except Exception:pass
   return await q.answer('Payment '+status+'.')
- async def broadcast_confirm(self,q,choice):
-  session=await self.db.admin_sessions.find_one({'admin_id':q.from_user.id,'kind':'broadcast','step':'confirm'})
-  if not session:return await q.answer('This broadcast has expired.',show_alert=True)
-  await self.db.admin_sessions.delete_one({'_id':session['_id']})
-  if choice=='cancel':return await self.edit(q,'Broadcast cancelled.',admin_kb())
+ async def _deliver_broadcast(self,send_fn):
   users=self.db.users.find({}, {'telegram_id':1}).sort('telegram_id',1).batch_size(100); sent=failed=0
   async for user in users:
    retries=0
    while True:
     try:
-     if session.get('source_message_id'):
-      await self.app.copy_message(user['telegram_id'],session['source_chat_id'],session['source_message_id'])
-     else:await self.app.send_message(user['telegram_id'],session['text'],parse_mode=None)
+     await send_fn(user['telegram_id'])
      sent+=1;break
     except Exception as exc:
      if type(exc).__name__=='FloodWait' and retries<3:
       await asyncio.sleep(max(1,getattr(exc,'value',1)));retries+=1;continue
      failed+=1;break
+  return sent, failed
+ async def broadcast_collection_picker(self,q,page=0):
+  """Show paginated active collections so an admin can pick one to broadcast."""
+  total=await self.db.collections.count_documents({'active':True})
+  page,pages,size=page_data(total,page)
+  items=await self.db.collections.find({'active':True}).sort('created_at',-1).skip(page*size).limit(size).to_list(size)
+  lines=['📦 <b>BROADCAST COLLECTION</b>','',f'Select a collection to broadcast ({total} active):' if total else 'No active collections available to broadcast.']
+  rows=[]
+  for index,item in enumerate(items,page*size+1):
+   lines.append(f'{index}. <b>{escape(item["title"])}</b> — {item.get("media_count",0)} files · {item.get("price",0)} tokens')
+   rows.append([B(f'📦 {item["title"][:45]}',f'admin:broadcast:select:{item["_id"]}')])
+  if pages>1:
+   rows.append(kb.pager('admin:broadcast:collection',page,pages))
+  rows.append([B('◀️ Back','admin:broadcast'),B('🏠 Admin Menu','admin:home')])
+  return await self.edit(q,'\n'.join(lines),K(rows))
+ async def broadcast_collection_preview(self,q,collection_id):
+  """Preview the exact Start Watching card for a collection and ask for confirmation."""
+  c=await self.collections.get(collection_id)
+  if not c:return await q.answer('Collection not found or inactive.',show_alert=True)
+  await self.db.admin_sessions.delete_many({'admin_id':q.from_user.id,'kind':'broadcast'})
+  await self.db.admin_sessions.insert_one({'admin_id':q.from_user.id,'kind':'broadcast','step':'confirm','collection_id':str(c['_id']),'created_at':now()})
+  text,markup=await self.collection_card(c,saved=False)
+  if c.get('cover_file_id'):
+   try:await q.message.reply_photo(c['cover_file_id'],caption=text,reply_markup=markup)
+   except Exception:await q.message.reply_text(text,reply_markup=markup)
+  else:
+   await q.message.reply_text(text,reply_markup=markup)
+  return await q.message.reply_text(f'📢 <b>Broadcast preview above</b>\n\nCollection: <b>{escape(c["title"])}</b>\nConfirm to send this collection card with Start Watching buttons to all registered users.',reply_markup=K([[B('✅ Confirm broadcast','admin:broadcast_confirm:send'),B('❌ Cancel','admin:broadcast_confirm:cancel')]]))
+ async def broadcast_confirm(self,q,choice):
+  session=await self.db.admin_sessions.find_one({'admin_id':q.from_user.id,'kind':'broadcast','step':'confirm'})
+  if not session:return await q.answer('This broadcast has expired.',show_alert=True)
+  await self.db.admin_sessions.delete_one({'_id':session['_id']})
+  if choice=='cancel':return await self.edit(q,'Broadcast cancelled.',admin_kb())
+  if session.get('collection_id'):
+   c=await self.collections.get(session['collection_id'])
+   if not c:return await self.edit(q,'❌ This collection is no longer active or available.',admin_kb())
+   text,share_url=await self.collection_card_parts(c)
+   saved_docs=await self.db.saved_collections.find({'collection_id':c['_id']},{'user_id':1}).to_list(None)
+   saved_users={doc['user_id'] for doc in saved_docs}
+   markup_unsaved=kb.card(str(c['_id']),False,share_url)
+   markup_saved=kb.card(str(c['_id']),True,share_url) if saved_users else markup_unsaved
+   async def send_card(uid):
+    markup=markup_saved if uid in saved_users else markup_unsaved
+    if c.get('cover_file_id'):await self.app.send_photo(uid,c['cover_file_id'],caption=text,reply_markup=markup)
+    else:await self.app.send_message(uid,text,reply_markup=markup)
+   sent,failed=await self._deliver_broadcast(send_card)
+  else:
+   async def send_custom(uid):
+    if session.get('source_message_id'):await self.app.copy_message(uid,session['source_chat_id'],session['source_message_id'])
+    else:await self.app.send_message(uid,session['text'],parse_mode=None)
+   sent,failed=await self._deliver_broadcast(send_custom)
   return await self.edit(q,f'📢 Broadcast finished.\nDelivered: {sent}\nFailed: {failed}',admin_kb())
  async def broadcast_command(self,m):
   if not await self.admin_ok(m.from_user.id):return await m.reply_text('❌ Access denied.')
   text=' '.join(m.command[1:]).strip() if len(m.command)>1 else ''
   if not text:
    await self.db.admin_sessions.delete_many({'admin_id':m.from_user.id,'kind':'broadcast'})
-   await self.db.admin_sessions.insert_one({'admin_id':m.from_user.id,'kind':'broadcast','step':'content','created_at':now()})
-   return await m.reply_text('Send the text or media you want to broadcast. It will be shown for confirmation before sending. Use /cancel to stop.')
+   return await m.reply_text('📢 <b>BROADCAST</b>\n\nChoose what you want to broadcast to all users:',reply_markup=broadcast_kb())
   await self.db.admin_sessions.delete_many({'admin_id':m.from_user.id,'kind':'broadcast'})
   await self.db.admin_sessions.insert_one({'admin_id':m.from_user.id,'kind':'broadcast','step':'confirm','text':text,'created_at':now()})
   return await m.reply_text(f'<b>Broadcast preview</b>\n\n{escape(text)}',reply_markup=K([[B('✅ Confirm broadcast','admin:broadcast_confirm:send'),B('❌ Cancel','admin:broadcast_confirm:cancel')]]))
@@ -269,6 +348,13 @@ class AppService:
    if c: text+=f'{i}. {c["title"]}\n';rows.append([B(c['title'][:50],f'vaultopen:{kind}:{c["_id"]}')])
   if not items:text+='No collections yet.'
   rows += [[*kb.pager(f'vault:{kind}',page,pages)],[B('👤 Profile','menu:profile')]];await self.edit(q,text,K(rows))
+ async def update_bot_commands(self,q):
+  """Register all bot commands and descriptions in Telegram's global menu."""
+  from pyrogram.types import BotCommand, BotCommandScopeDefault
+  commands=[BotCommand(cmd,desc) for cmd,desc in BOT_COMMANDS]
+  await self.app.set_bot_commands(commands,scope=BotCommandScopeDefault())
+  lines='\n'.join(f'• <code>/{cmd}</code> — {escape(desc)}' for cmd,desc in BOT_COMMANDS)
+  return await self.edit(q,f'✅ <b>Bot Commands Updated ({len(BOT_COMMANDS)})</b>\n\n{lines}\n\n<i>All commands are now visible in the Telegram menu.</i>',K([[B('🔄 Update Again','admin:commands')],[B('🏠 Admin Menu','admin:home')]]))
  async def admin(self,m):
   if not await self.admin_ok(m.from_user.id):return await m.reply_text('❌ <b>Access denied</b>\n<i>You are not authorized to open the admin panel.</i>')
   await m.reply_text('🛠 <b>ADMIN PANEL</b>',reply_markup=admin_kb())
@@ -278,6 +364,8 @@ class AppService:
   if section=='home': return await self.edit(q,'🛠 <b>ᴀᴅᴍɪɴ ᴘᴀɴᴇʟ</b>',admin_kb())
   if section=='storage':
    _, report=await self.storage.status(self.app); return await self.edit(q,report,K([[B('🔄 Test Again','admin:storage')],[B('🏠 Admin Menu','admin:home')]]))
+  if section=='commands':
+   return await self.update_bot_commands(q)
   if section=='admins' and action=='add':
    await self.db.admin_sessions.delete_many({'admin_id':q.from_user.id,'kind':'admin'})
    await self.db.admin_sessions.insert_one({'admin_id':q.from_user.id,'kind':'admin','created_at':now()})
@@ -362,9 +450,17 @@ class AppService:
    await self.db.admin_sessions.insert_one({'admin_id':q.from_user.id,'kind':'token_change','step':'user_id','created_at':now()})
    return await q.message.reply_text('🪙 <b>CHANGE USER TOKENS</b>\n\nSend the user’s <b>numeric Telegram ID</b>.\n<i>Use /cancel to stop this action.</i>')
   if section=='broadcast':
+   if action=='custom':
+    await self.db.admin_sessions.delete_many({'admin_id':q.from_user.id,'kind':'broadcast'})
+    await self.db.admin_sessions.insert_one({'admin_id':q.from_user.id,'kind':'broadcast','step':'content','created_at':now()})
+    return await q.message.reply_text('📢 Send the text or media you want to broadcast. It will be shown for confirmation before sending. Use /cancel to stop.')
+   if action=='collection':
+    page=int(p[2]) if len(p)>2 and p[2].isdigit() else 0
+    return await self.broadcast_collection_picker(q,page)
+   if action=='select' and len(p)>2:
+    return await self.broadcast_collection_preview(q,p[2])
    await self.db.admin_sessions.delete_many({'admin_id':q.from_user.id,'kind':'broadcast'})
-   await self.db.admin_sessions.insert_one({'admin_id':q.from_user.id,'kind':'broadcast','step':'content','created_at':now()})
-   return await q.message.reply_text('📢 Send the text or media you want to broadcast. It will be shown for confirmation before sending. Use /cancel to stop.')
+   return await self.edit(q,'📢 <b>BROADCAST</b>\n\nChoose what you want to broadcast to all users:',broadcast_kb())
   if section=='broadcast_confirm' and len(p)>1:
    return await self.broadcast_confirm(q,p[1])
   if section=='payment' and len(p)>2: return await self.review_payment(q,p[1],p[2])
